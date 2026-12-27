@@ -96,16 +96,24 @@ sales.post('/checkout', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), async (
   const { items, ...totals } = await price(b);
   if (totals.total < 100) throw new Fail('Order total is too low to pay online');
   const token = crypto.randomBytes(24).toString('hex');
+  const { value: seq } = await db.counter.upsert({ where: { name: 'order' }, update: { value: { increment: 1 } }, create: { name: 'order', value: 1 } });
   const order = await db.$transaction(async tx => {
     for (const i of items) {
-      const n = await tx.$executeRaw`UPDATE "Variant" SET reserved = reserved + ${i.qty} WHERE id = ${i.variantId} AND stock - reserved >= ${i.qty}`;
-      if (!n) throw new Fail(`Not enough stock for ${i.name}`, 409);
+      // Only update if nobody changed the stock since we read it
+      const v = await tx.variant.findUnique({ where: { id: i.variantId } });
+      const r = v && v.stock - v.reserved >= i.qty
+        ? await tx.variant.updateMany({ where: { id: v.id, stock: v.stock, reserved: v.reserved }, data: { reserved: { increment: i.qty } } })
+        : { count: 0 };
+      if (!r.count) throw new Fail(`Not enough stock for ${i.name}`, 409);
     }
     if (totals.couponCode) {
-      const n = await tx.$executeRaw`UPDATE "Coupon" SET used = used + 1 WHERE code = ${totals.couponCode} AND ("usageLimit" IS NULL OR used < "usageLimit")`;
-      if (!n) throw new Fail('This coupon has been used up', 409);
+      const c = await tx.coupon.findUnique({ where: { code: totals.couponCode } });
+      const r = c && (c.usageLimit === null || c.used < c.usageLimit)
+        ? await tx.coupon.updateMany({ where: { code: c.code, used: c.used }, data: { used: { increment: 1 } } })
+        : { count: 0 };
+      if (!r.count) throw new Fail('This coupon has been used up', 409);
     }
-    return tx.order.create({ data: { ...totals, userId, name: b.name, email: b.email, phone: b.phone, address: b.address,
+    return tx.order.create({ data: { ...totals, seq, userId, name: b.name, email: b.email, phone: b.phone, address: b.address,
       token, reference: `pay_${crypto.randomBytes(12).toString('hex')}`, items: { create: items } } });
   });
   try {
