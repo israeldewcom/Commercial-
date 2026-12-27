@@ -1,0 +1,166 @@
+import { Router, RequestHandler } from 'express';
+import crypto from 'crypto';
+import rateLimit from 'express-rate-limit';
+import jwt from 'jsonwebtoken';
+import { Prisma, Order } from '@prisma/client';
+import { z } from 'zod';
+import { db, requireRole } from '../lib';
+export const sales = Router();
+export class Fail extends Error { constructor(message: string, public status = 400) { super(message); } }
+type Tx = Prisma.TransactionClient;
+const key = () => { const k = process.env.PAYSTACK_SECRET_KEY; if (!k) throw new Fail('Payments are not configured', 503); return k; };
+async function paystack(path: string, body?: object): Promise<any> {
+  const r = await fetch(`https://api.paystack.co/transaction/${path}`, {
+    method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), signal: AbortSignal.timeout(15_000),
+    headers: { Authorization: `Bearer ${key()}`, 'Content-Type': 'application/json' },
+  });
+  const j: any = await r.json();
+  if (!r.ok || !j.status) throw new Fail('Payment provider error', 502);
+  return j.data;
+}
+const basket = z.object({
+  items: z.array(z.object({ variantId: z.string(), qty: z.number().int().min(1).max(100) })).min(1).max(50),
+  zoneId: z.string(), couponCode: z.string().trim().toUpperCase().optional(),
+});
+async function price(b: z.infer<typeof basket>) {
+  const qtys = new Map<string, number>();
+  b.items.forEach(i => qtys.set(i.variantId, (qtys.get(i.variantId) ?? 0) + i.qty));
+  const found = await db.variant.findMany({ where: { id: { in: [...qtys.keys()] }, product: { status: 'published' } }, include: { product: true } });
+  if (found.length !== qtys.size) throw new Fail('An item is no longer available');
+  const items = found.map(v => ({ variantId: v.id, name: v.product.name, price: v.price, qty: qtys.get(v.id)! }));
+  const zone = await db.zone.findFirst({ where: { id: b.zoneId, active: true } });
+  if (!zone) throw new Fail('Choose a delivery area');
+  const subtotal = items.reduce((s, i) => s + i.price * i.qty, 0);
+  let delivery = zone.freeThreshold !== null && subtotal >= zone.freeThreshold ? 0 : zone.fee;
+  let discount = 0;
+  if (b.couponCode) {
+    const c = await db.coupon.findUnique({ where: { code: b.couponCode } });
+    if (!c || !c.active || (c.expiresAt && c.expiresAt < new Date()) || subtotal < c.minOrder || (c.usageLimit !== null && c.used >= c.usageLimit))
+      throw new Fail('This coupon cannot be used');
+    if (c.type === 'percent') discount = Math.round(subtotal * c.value / 100);
+    if (c.type === 'fixed') discount = Math.min(c.value, subtotal);
+    if (c.type === 'free_delivery') delivery = 0;
+  }
+  return { items, zone: zone.name, couponCode: b.couponCode, subtotal, discount, delivery, total: subtotal - discount + delivery };
+}
+// Undo stock and coupon holds for an order that was never paid
+async function release(tx: Tx, orderId: string) {
+  const o = await tx.order.findUniqueOrThrow({ where: { id: orderId }, include: { items: true } });
+  for (const i of o.items) await tx.variant.update({ where: { id: i.variantId }, data: { reserved: { decrement: i.qty } } });
+  if (o.couponCode) await tx.coupon.updateMany({ where: { code: o.couponCode }, data: { used: { decrement: 1 } } });
+}
+async function cancelUnpaid(id: string) {
+  await db.$transaction(async tx => {
+    const r = await tx.order.updateMany({ where: { id, status: 'pending' }, data: { status: 'cancelled', paymentStatus: 'failed' } });
+    if (r.count) await release(tx, id);
+  });
+}
+export async function expireOrders() {
+  const old = await db.order.findMany({ where: { status: 'pending', createdAt: { lt: new Date(Date.now() - 30 * 60_000) } } });
+  for (const o of old) await cancelUnpaid(o.id);
+}
+async function markPaid(reference: string, amount: number, currency: string) {
+  const o = await db.order.findUnique({ where: { reference }, include: { items: true } });
+  if (!o) return;
+  if (amount !== o.total || currency !== 'NGN') { console.error('Payment mismatch', reference); return; }
+  await db.$transaction(async tx => {
+    const r = await tx.order.updateMany({ where: { id: o.id, status: 'pending' }, data: { status: 'processing', paymentStatus: 'paid' } });
+    if (r.count) {
+      for (const i of o.items) await tx.variant.update({ where: { id: i.variantId }, data: { stock: { decrement: i.qty }, reserved: { decrement: i.qty } } });
+    } else {
+      // Paid after expiry: stays cancelled and shows as paid, so it needs a refund
+      await tx.order.updateMany({ where: { id: o.id, status: 'cancelled', paymentStatus: 'failed' }, data: { paymentStatus: 'paid' } });
+    }
+  });
+}
+export const webhook: RequestHandler = async (req, res) => {
+  const expected = crypto.createHmac('sha512', key()).update(req.body).digest();
+  const given = Buffer.from(String(req.headers['x-paystack-signature'] ?? ''), 'hex');
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) { res.sendStatus(401); return; }
+  const e = JSON.parse(req.body.toString());
+  if (e.event === 'charge.success') await markPaid(e.data.reference, e.data.amount, e.data.currency);
+  res.sendStatus(200);
+};
+const view = (o: Order & { items?: unknown[] }) => ({ ...o, number: `ORD-${String(o.seq).padStart(6, '0')}` });
+sales.get('/zones', async (_req, res) => { res.json(await db.zone.findMany({ where: { active: true } })); });
+sales.post('/checkout/quote', async (req, res) => { res.json(await price(basket.parse(req.body))); });
+sales.post('/checkout', rateLimit({ windowMs: 15 * 60_000, limit: 20 }), async (req, res) => {
+  const b = basket.extend({ name: z.string().min(2), email: z.string().email(), phone: z.string().min(7), address: z.string().min(5) }).parse(req.body);
+  key();
+  let userId: string | undefined;
+  const bearer = req.headers.authorization?.replace('Bearer ', '');
+  if (bearer) {
+    try { userId = String((jwt.verify(bearer, process.env.JWT_SECRET!, { algorithms: ['HS256'] }) as jwt.JwtPayload).sub); }
+    catch { throw new Fail('Please sign in again', 401); }
+  }
+  const { items, ...totals } = await price(b);
+  if (totals.total < 100) throw new Fail('Order total is too low to pay online');
+  const token = crypto.randomBytes(24).toString('hex');
+  const order = await db.$transaction(async tx => {
+    for (const i of items) {
+      const n = await tx.$executeRaw`UPDATE "Variant" SET reserved = reserved + ${i.qty} WHERE id = ${i.variantId} AND stock - reserved >= ${i.qty}`;
+      if (!n) throw new Fail(`Not enough stock for ${i.name}`, 409);
+    }
+    if (totals.couponCode) {
+      const n = await tx.$executeRaw`UPDATE "Coupon" SET used = used + 1 WHERE code = ${totals.couponCode} AND ("usageLimit" IS NULL OR used < "usageLimit")`;
+      if (!n) throw new Fail('This coupon has been used up', 409);
+    }
+    return tx.order.create({ data: { ...totals, userId, name: b.name, email: b.email, phone: b.phone, address: b.address,
+      token, reference: `pay_${crypto.randomBytes(12).toString('hex')}`, items: { create: items } } });
+  });
+  try {
+    const pay = await paystack('initialize', { email: order.email, amount: order.total, currency: 'NGN', reference: order.reference,
+      callback_url: `${process.env.FRONTEND_URL}?track=${token}` });
+    res.status(201).json({ paymentUrl: pay.authorization_url, reference: order.reference, trackingToken: token });
+  } catch (e) { await cancelUnpaid(order.id); throw e; }
+});
+sales.get('/payments/verify/:reference', async (req, res) => {
+  const ref = String(req.params.reference);
+  if (!(await db.order.findUnique({ where: { reference: ref } }))) throw new Fail('Payment not found', 404);
+  const d = await paystack(`verify/${encodeURIComponent(ref)}`);
+  if (d.status === 'success') await markPaid(ref, d.amount, d.currency);
+  const o = await db.order.findUniqueOrThrow({ where: { reference: ref } });
+  res.json({ status: o.status, paymentStatus: o.paymentStatus });
+});
+sales.get('/track/:token', async (req, res) => {
+  const o = await db.order.findUnique({ where: { token: String(req.params.token) }, include: { items: true } });
+  if (!o) throw new Fail('Order not found', 404);
+  const v = view(o);
+  res.json({ number: v.number, status: v.status, paymentStatus: v.paymentStatus, total: v.total, items: v.items });
+});
+sales.get('/orders', requireRole(), async (_req, res) => {
+  res.json((await db.order.findMany({ where: { userId: res.locals.user.id }, include: { items: true }, orderBy: { seq: 'desc' } })).map(view));
+});
+export const salesAdmin = Router();
+salesAdmin.get('/orders', async (_req, res) => { res.json((await db.order.findMany({ include: { items: true }, orderBy: { seq: 'desc' }, take: 200 })).map(view)); });
+salesAdmin.patch('/orders/:id/status', async (req, res) => {
+  const { status } = z.object({ status: z.enum(['dispatched', 'delivered', 'cancelled']) }).parse(req.body);
+  const o = await db.order.findUnique({ where: { id: String(req.params.id) }, include: { items: true } });
+  if (!o) throw new Fail('Order not found', 404);
+  const allowed: Record<string, string[]> = { pending: ['cancelled'], processing: ['dispatched', 'cancelled'], dispatched: ['delivered'] };
+  if (!allowed[o.status]?.includes(status)) throw new Fail(`Cannot change ${o.status} to ${status}`);
+  if (o.status === 'pending') await cancelUnpaid(o.id);
+  else await db.$transaction(async tx => {
+    const r = await tx.order.updateMany({ where: { id: o.id, status: o.status }, data: { status } });
+    if (!r.count) throw new Fail('Order changed, please reload', 409);
+    if (status === 'cancelled') for (const i of o.items) await tx.variant.update({ where: { id: i.variantId }, data: { stock: { increment: i.qty } } });
+  });
+  res.json({ ok: true });
+});
+// Records a refund you have already made in the Paystack dashboard
+salesAdmin.post('/orders/:id/refunded', async (req, res) => {
+  const r = await db.order.updateMany({ where: { id: String(req.params.id), status: 'cancelled', paymentStatus: 'paid' }, data: { paymentStatus: 'refunded' } });
+  if (!r.count) throw new Fail('Only a paid, cancelled order can be marked refunded');
+  res.json({ ok: true });
+});
+const money = z.number().int().min(0);
+const zone = z.object({ name: z.string().min(1), fee: money, freeThreshold: money.nullish(), eta: z.string(), active: z.boolean().optional() });
+const coupon = z.object({ code: z.string().trim().toUpperCase().min(3), type: z.enum(['percent', 'fixed', 'free_delivery']), value: money,
+  minOrder: money.optional(), usageLimit: z.number().int().min(1).nullish(), expiresAt: z.coerce.date().nullish(), active: z.boolean().optional() })
+  .refine(c => c.type !== 'percent' || c.value <= 100, 'Percent cannot exceed 100');
+salesAdmin.get('/zones', async (_req, res) => { res.json(await db.zone.findMany()); });
+salesAdmin.post('/zones', async (req, res) => { res.status(201).json(await db.zone.create({ data: zone.parse(req.body) })); });
+salesAdmin.patch('/zones/:id', async (req, res) => { res.json(await db.zone.update({ where: { id: String(req.params.id) }, data: zone.partial().parse(req.body) })); });
+salesAdmin.get('/coupons', async (_req, res) => { res.json(await db.coupon.findMany()); });
+salesAdmin.post('/coupons', async (req, res) => { res.status(201).json(await db.coupon.create({ data: coupon.parse(req.body) })); });
+salesAdmin.delete('/coupons/:code', async (req, res) => { await db.coupon.update({ where: { code: String(req.params.code) }, data: { active: false } }); res.sendStatus(204); });
