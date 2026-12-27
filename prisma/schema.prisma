@@ -1,0 +1,198 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+enum Role {
+  customer
+  staff
+  admin
+  super_admin
+}
+enum ProductStatus {
+  draft
+  published
+  archived
+}
+// All money is stored in kobo
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  name         String
+  phone        String?
+  role         Role      @default(customer)
+  createdAt    DateTime  @default(now())
+  sessions     Session[]
+}
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+}
+model Category {
+  id       String    @id @default(cuid())
+  name     String
+  slug     String    @unique
+  image    String?
+  visible  Boolean   @default(true)
+  sort     Int       @default(0)
+  products Product[]
+}
+model Product {
+  id          String        @id @default(cuid())
+  name        String
+  slug        String        @unique
+  description String        @default("")
+  categoryId  String
+  category    Category      @relation(fields: [categoryId], references: [id])
+  price       Int
+  prevPrice   Int?
+  images      String[]
+  attributes  Json          @default("{}")
+  status      ProductStatus @default(draft)
+  featured    Boolean       @default(false)
+  createdAt   DateTime      @default(now())
+  variants    Variant[]
+}
+model Variant {
+  id        String  @id @default(cuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku       String? @unique
+  color     String?
+  size      String?
+  price     Int
+  stock     Int     @default(0)
+  reserved  Int     @default(0)
+}
+model Setting {
+  key   String @id
+  value Json
+}
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String
+  action    String
+  createdAt DateTime @default(now())
+}
+model Zone {
+  id            String  @id @default(cuid())
+  name          String  @unique
+  fee           Int
+  freeThreshold Int?
+  eta           String
+  active        Boolean @default(true)
+}
+model Coupon {
+  code       String    @id
+  type       String
+  value      Int
+  minOrder   Int       @default(0)
+  usageLimit Int?
+  used       Int       @default(0)
+  expiresAt  DateTime?
+  active     Boolean   @default(true)
+}
+model Order {
+  id            String      @id @default(cuid())
+  seq           Int         @unique @default(autoincrement())
+  token         String      @unique
+  reference     String      @unique
+  userId        String?
+  name          String
+  email         String
+  phone         String
+  address       String
+  zone          String
+  subtotal      Int
+  discount      Int
+  delivery      Int
+  total         Int
+  couponCode    String?
+  status        String      @default("pending")
+  paymentStatus String      @default("initiated")
+  createdAt     DateTime    @default(now())
+  items         OrderItem[]
+}
+model OrderItem {
+  id        String @id @default(cuid())
+  orderId   String
+  order     Order  @relation(fields: [orderId], references: [id])
+  variantId String
+  name      String
+  price     Int
+  qty       Int
+}
+model Wishlist {
+  userId    String
+  productId String
+  @@id([userId, productId])
+}
+model Review {
+  userId    String
+  productId String
+  rating    Int
+  body      String
+  createdAt DateTime @default(now())
+  @@id([userId, productId])
+}
+model Post {
+  id         String   @id @default(cuid())
+  caption    String
+  media      String?
+  productIds String[]
+  createdAt  DateTime @default(now())
+}
+model Like {
+  userId String
+  postId String
+  @@id([userId, postId])
+}
+model Comment {
+  id        String   @id @default(cuid())
+  postId    String
+  userId    String
+  body      String
+  createdAt DateTime @default(now())
+}
+model Message {
+  id        String   @id @default(cuid())
+  userId    String
+  fromStore Boolean  @default(false)
+  productId String?
+  body      String
+  createdAt DateTime @default(now())
+}
+model Service {
+  id       String  @id @default(cuid())
+  name     String
+  slug     String  @unique
+  price    Int
+  duration String
+  active   Boolean @default(true)
+}
+model ServiceRequest {
+  id        String   @id @default(cuid())
+  serviceId String
+  userId    String
+  notes     String
+  status    String   @default("pending")
+  createdAt DateTime @default(now())
+}
+model Collection {
+  id         String   @id @default(cuid())
+  name       String
+  slug       String   @unique
+  image      String?
+  productIds String[]
+}
+model Attribute {
+  id      String   @id @default(cuid())
+  name    String   @unique
+  options String[]
+}
