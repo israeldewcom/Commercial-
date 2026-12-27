@@ -42,6 +42,7 @@ model Category {
   visible  Boolean   @default(true)
   sort     Int       @default(0)
   products Product[]
+  desc     String?
 }
 model Product {
   id          String        @id @default(auto()) @map("_id") @db.ObjectId
@@ -58,6 +59,7 @@ model Product {
   featured    Boolean       @default(false)
   createdAt   DateTime      @default(now())
   variants    Variant[]
+  views       Int           @default(0)
 }
 model Variant {
   id        String  @id @default(auto()) @map("_id") @db.ObjectId
@@ -87,6 +89,7 @@ model Zone {
   freeThreshold Int?
   eta           String
   active        Boolean @default(true)
+  cities        String[]
 }
 model Coupon {
   code       String    @id @map("_id")
@@ -118,6 +121,7 @@ model Order {
   paymentStatus String      @default("initiated")
   createdAt     DateTime    @default(now())
   items         OrderItem[]
+  paymentMethod String      @default("paystack")
 }
 model OrderItem {
   id        String @id @default(auto()) @map("_id") @db.ObjectId
@@ -127,6 +131,9 @@ model OrderItem {
   name      String
   price     Int
   qty       Int
+  productId String?
+  variant   String?
+  image     String?
 }
 model Wishlist {
   id        String @id @default(auto()) @map("_id") @db.ObjectId
@@ -149,6 +156,7 @@ model Post {
   media      String?
   productIds String[]
   createdAt  DateTime @default(now())
+  featured   Boolean  @default(false)
 }
 model Like {
   id     String @id @default(auto()) @map("_id") @db.ObjectId
@@ -170,6 +178,7 @@ model Message {
   productId String?
   body      String
   createdAt DateTime @default(now())
+  read      Boolean  @default(false)
 }
 model Service {
   id       String  @id @default(auto()) @map("_id") @db.ObjectId
@@ -178,6 +187,9 @@ model Service {
   price    Int
   duration String
   active   Boolean @default(true)
+  description String  @default("")
+  image       String?
+  featured    Boolean @default(false)
 }
 model ServiceRequest {
   id        String   @id @default(auto()) @map("_id") @db.ObjectId
@@ -193,13 +205,24 @@ model Collection {
   slug       String   @unique
   image      String?
   productIds String[]
+  desc       String?
 }
 model Attribute {
   id      String   @id @default(auto()) @map("_id") @db.ObjectId
   name    String   @unique
   options String[]
+  type       String  @default("select")
+  filterable Boolean @default(true)
 }
 model Counter {
   name  String @id @map("_id")
   value Int
+}
+model Notification {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String
+  type      String
+  text      String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
 }
