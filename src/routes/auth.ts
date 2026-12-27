@@ -3,22 +3,27 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { db, signAccess, requireRole } from '../lib';
+import { db, signAccess, requireRole, feature, fire, Fail } from '../lib';
 export const auth = Router();
 const limit = rateLimit({ windowMs: 15 * 60_000, limit: 20 });
 const hash = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
-const cookie = { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict' as const, path: '/api/v1/auth' };
+// Set COOKIE_SAMESITE=none when the shop and the API are on different sites (needs HTTPS)
+const sameSite = process.env.COOKIE_SAMESITE === 'none' ? 'none' as const : 'strict' as const;
+const cookie = { httpOnly: true, secure: sameSite === 'none' || process.env.NODE_ENV === 'production', sameSite, path: '/api/v1/auth' };
 const email = z.string().trim().toLowerCase().email();
-const pub = (u: { id: string; email: string; name: string; role: string }) => ({ id: u.id, email: u.email, name: u.name, role: u.role });
-async function startSession(res: Response, user: Parameters<typeof pub>[0]) {
+type U = { id: string; email: string; name: string; role: string; phone: string | null; createdAt: Date };
+const pub = (u: U) => ({ id: u.id, email: u.email, name: u.name, role: u.role, phone: u.phone, createdAt: u.createdAt });
+async function startSession(res: Response, user: U) {
   const token = crypto.randomBytes(48).toString('hex');
   const maxAge = 30 * 86_400_000;
   await db.session.create({ data: { userId: user.id, tokenHash: hash(token), expiresAt: new Date(Date.now() + maxAge) } });
   res.cookie('rt', token, { ...cookie, maxAge }).json({ user: pub(user), accessToken: signAccess(user.id) });
 }
 auth.post('/register', limit, async (req, res) => {
+  if (!(await feature('registration'))) throw new Fail('Registration is closed', 403);
   const b = z.object({ name: z.string().trim().min(2), email, password: z.string().min(8).max(72) }).parse(req.body);
   const user = await db.user.create({ data: { name: b.name, email: b.email, passwordHash: await bcrypt.hash(b.password, 12) } });
+  await fire('customer.registered', { userId: user.id });
   await startSession(res, user);
 });
 auth.post('/login', limit, async (req, res) => {
@@ -39,3 +44,7 @@ auth.post('/logout', async (req, res) => {
   res.clearCookie('rt', cookie).status(204).end();
 });
 auth.get('/me', requireRole(), (_req, res) => { res.json(pub(res.locals.user)); });
+auth.patch('/me', limit, requireRole(), async (req, res) => {
+  const data = z.object({ name: z.string().trim().min(2).optional(), email: email.optional(), phone: z.string().trim().max(30).nullish() }).parse(req.body);
+  res.json(pub(await db.user.update({ where: { id: res.locals.user.id }, data })));
+});
