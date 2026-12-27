@@ -25,6 +25,8 @@ const errors: ErrorRequestHandler = (err, _req, res, _next) => {
   if (err instanceof Fail) { res.status(err.status).json({ error: err.message }); return; }
   if (err instanceof ZodError) { res.status(400).json({ error: err.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ') }); return; }
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (err.code === 'P2023') { res.status(400).json({ error: 'Invalid id' }); return; }
+    if (err.code === 'P2034') { res.status(409).json({ error: 'Busy, please try again' }); return; }
     if (err.code === 'P2002') { res.status(409).json({ error: 'That value is already in use' }); return; }
     if (err.code === 'P2025') { res.status(404).json({ error: 'Record not found' }); return; }
     if (err.code === 'P2003') { res.status(400).json({ error: 'A linked record does not exist' }); return; }
