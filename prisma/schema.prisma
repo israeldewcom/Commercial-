@@ -226,3 +226,9 @@ model Notification {
   read      Boolean  @default(false)
   createdAt DateTime @default(now())
 }
+model Upload {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  type      String
+  data      Bytes
+  createdAt DateTime @default(now())
+}
