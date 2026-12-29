@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { db, Fail } from '../lib';
@@ -13,17 +14,48 @@ function sniff(b: Buffer) {
   return null;
 }
 
+// Accepts either CLOUDINARY_URL or the three separate variables
+function cloudinary() {
+  const env = (k: string) => process.env[k]?.trim();
+  const url = env('CLOUDINARY_URL');
+  if (url?.startsWith('cloudinary://')) {
+    const u = new URL(url);
+    return { cloud: u.hostname, key: u.username, secret: u.password };
+  }
+  const cloud = env('CLOUDINARY_CLOUD_NAME'), key = env('CLOUDINARY_API_KEY'), secret = env('CLOUDINARY_API_SECRET');
+  if (cloud && key && secret) return { cloud, key, secret };
+  throw new Fail('Cloudinary is not set up on the server', 500);
+}
+
 uploadsAdmin.post('/uploads', async (req, res) => {
   const { data } = z.object({ data: z.string().min(1) }).parse(req.body);
   const bytes = Buffer.from(data.replace(/^data:[^,]*,/, ''), 'base64');
   if (bytes.length > MAX_BYTES) throw new Fail('Image is too large (1.5MB limit)', 413);
   const type = sniff(bytes);
   if (!type) throw new Fail('Only JPG, PNG or WebP images are allowed');
-  const file = await db.upload.create({ data: { type, data: bytes }, select: { id: true } });
-  const base = process.env.PUBLIC_URL?.replace(/\/$/, '') || `${req.protocol}://${req.get('host')}`;
-  res.status(201).json({ url: `${base}/api/v1/uploads/${file.id}` });
+
+  const { cloud, key, secret } = cloudinary();
+  const folder = 'commerce';
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  // Signed upload: the signed fields in alphabetical order, followed by the secret
+  const signature = createHash('sha1').update(`folder=${folder}&timestamp=${timestamp}${secret}`).digest('hex');
+  const form = new FormData();
+  form.set('file', `data:${type};base64,${bytes.toString('base64')}`);
+  form.set('api_key', key);
+  form.set('folder', folder);
+  form.set('timestamp', timestamp);
+  form.set('signature', signature);
+
+  const r = await fetch(`https://api.cloudinary.com/v1_1/${cloud}/image/upload`, { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
+  const out = (await r.json().catch(() => ({}))) as { secure_url?: string; error?: { message?: string } };
+  if (!r.ok || !out.secure_url) {
+    console.error('Cloudinary upload failed', r.status, out.error?.message);
+    throw new Fail(`Cloudinary: ${out.error?.message ?? 'upload failed'}`, 502);
+  }
+  res.status(201).json({ url: out.secure_url });
 });
 
+// Images saved in the database before the move to Cloudinary
 uploads.get('/uploads/:id', async (req, res) => {
   const file = await db.upload.findUnique({ where: { id: String(req.params.id) } });
   if (!file) throw new Fail('Image not found', 404);
